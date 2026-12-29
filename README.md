@@ -1,58 +1,108 @@
-# UAV Illegal Parking Detection System (Taipei)
+This project detects cars, vans, and trucks parked on red curbs in 4K drone images using YOLOv8 and SAHI.
 
-![Python](https://img.shields.io/badge/Python-3.13-blue.svg)
-![CUDA](https://img.shields.io/badge/CUDA-11.8-green.svg)
-![YOLOv8](https://img.shields.io/badge/Ultralytics-YOLOv8-orange.svg)
-![SAHI](https://img.shields.io/badge/SAHI-Vision-yellow.svg)
+![Annotated detection result: green boxes for legal vehicles, a red box for a vehicle on a red curb, and a red overlay on the detected curb](assets/final_result.png)
 
-A computer vision pipeline developed for detecting illegally parked vehicles from high-altitude 4K drone imagery (UAV). This project integrates object detection with Photogrammetry software for 3D spatial mapping.
+The annotated image above is the committed sample output. Green boxes mark legal vehicles, the red box marks a vehicle whose bounding box overlaps a red curb, and the red overlay marks the detected curb zone. The legend in that image reports 25 legal vehicles, 1 red curb zone, and 1 illegal parking violation.
 
-## System Output
+The raw drone images used here are of the NTNU campus. They were provided by the course lecturer for this academic project.
 
-![Final Detection Result](assets/final_result.png)
-> **Dataset Citation**: The raw drone imagery used in this pipeline represents the NTNU Campus. These aerial images were provided by the course lecturer for this academic project.
+## How detection works
 
-## Project Summary
-Detecting vehicles from high-altitude drone footage is challenging because objects appear very small (often under 10 pixels), causing standard object-detection models to miss targets or produce false positives. 
+`yolov8_detection.py` loads `mshamrai/yolov8x-visdrone` from Hugging Face and runs SAHI sliced inference on 512×512 tiles with 25% overlap. Detections smaller than 50 pixels², and any class other than `car`, `van`, or `truck`, are dropped. The confidence threshold is 0.30.
 
-This pipeline addresses this by combining a YOLOv8 Extra Large (`yolov8x`) model fine-tuned on the VisDrone dataset with Slicing Aided Hyper Inference (SAHI). By slicing 4K drone imagery into overlapping patches, the system maintains original image resolution to identify small vehicles. The pipeline then computes spatial intersections between detected vehicles and computer-vision-segmented red curbs (illegal zones) to flag violations. The system extracts pixel coordinates and exports them to a standardized CSV format for downstream 3D mapping.
+Red curbs are found by `red_line_detector.py`. If `runs/segment/runs/segment/red_line_seg/weights/best.pt` is present, a YOLOv8 segmentation model runs at confidence 0.05. If that file is missing, or if the model returns no masks, the detector falls back to HSV red-color thresholding, morphological cleanup, and a 100-pixel contour-area filter.
 
-## Key Features
-- **Small Object Detection (SAHI):** Slices high-resolution images (`512x512` chunks with `25%` overlap) before running inference, avoiding resolution loss from standard YOLO downsampling.
-- **Drone-Specific Weights:** Utilizes `mshamrai/yolov8x-visdrone`, a YOLOv8 Extra Large model fine-tuned on aerial drone data to reduce the domain gap.
-- **Class Filtering:** Explicitly tracks `car`, `truck`, and `van` classes while filtering out motorcycles and pedestrians.
-- **Red Curb Segmentation:** Uses OpenCV HSV color segmentation and geometric contour analysis to isolate painted red curbs.
-- **Violation Logic:** Computes Intersection over Union (IoU) between vehicle bounding boxes and dilated red zones to identify illegal parking.
-- **Photogrammetry Integration:** Exports illegal vehicle `(X, Y)` center-pixel coordinates to a standardized CSV for 3D marker generation.
+The red mask is dilated by 2 pixels. A kept vehicle is flagged illegal when at least 8% of its bounding-box pixels fall inside that dilated mask.
 
-## Environment & Requirements
-The pipeline was developed and tested in the following environment:
-- **OS**: Ubuntu Linux
-- **Python**: `3.13.12`
-- **CUDA**: `11.8` (NVIDIA compilation tools)
-- **Frameworks**: PyTorch, Ultralytics, SAHI, OpenCV
+## Setup
 
-### Setup
 ```bash
 python -m venv UAV_VENV
 source UAV_VENV/bin/activate
-pip install ultralytics sahi opencv-python torch torchvision
+pip install ultralytics sahi opencv-python torch torchvision huggingface_hub numpy pyproj folium
 ```
 
-## Usage
-Run the main detection pipeline on a specific drone image:
+`pyproj` is required by `convert_pixel_to_gps.py` and `collinearity_math.py`. `folium` is required by `visualize_map.py`. CUDA is used when `torch.cuda.is_available()` is true; otherwise the detector runs on CPU.
+
+Place input `.jpg` / `.JPG` files in the working directory or pass their paths on the command line. Those image files are gitignored.
+
+## Single-image detection
+
 ```bash
-./UAV_VENV/bin/python yolov8_detection.py <image_name>.jpg
+python yolov8_detection.py <image_name>.jpg
 ```
 
-**Outputs:**
-1. `output/final_result.png`: An annotated image displaying green bounding boxes for legal vehicles, red boxes for illegal vehicles, highlighted red curbs, and a dynamic statistics legend.
-2. `output/metashape_markers.csv`: A CSV file containing exact coordinate markers ready for photogrammetry software.
+If no path is given, the script looks for `0031549.jpg`.
 
-## Citations & Acknowledgements
-This pipeline relies heavily on the open-source community. We acknowledge the following tools, datasets, and algorithms:
+Outputs:
 
-1. **Ultralytics YOLOv8**: Jocher, G., Chaurasia, A., & Qiu, J. (2023). *YOLO by Ultralytics* (Version 8.0.0). [https://github.com/ultralytics/ultralytics](https://github.com/ultralytics/ultralytics)
-2. **SAHI (Slicing Aided Hyper Inference)**: Akyon, F. C., Altinuc, S. O., & Temizel, A. (2022). Slicing aided hyper inference and fine-tuning for small object detection. *IEEE International Conference on Image Processing (ICIP)*. [https://github.com/obss/sahi](https://github.com/obss/sahi)
-3. **VisDrone Dataset**: Zhu, P., Wen, L., Du, D., et al. (2021). Detection and tracking meet drones challenge. *IEEE Transactions on Pattern Analysis and Machine Intelligence*.
-4. **HuggingFace Hub (Model Weights)**: The Extra Large VisDrone fine-tuned weights were provided via HuggingFace Hub by `mshamrai`.
+- `output/final_result.png`: annotated image with legal and illegal vehicles, the red-curb overlay, and a count legend
+- `output/metashape_markers.csv`: center-pixel coordinates of illegal vehicles (`marker_label,image_name,x_pixel,y_pixel`)
+
+## Batch, GPS, and map scripts
+
+These scripts, and the HSV fallback when segmentation weights are absent, were added by `ntustigl`. The work was merged from [pull request #1](https://github.com/SametAtas/uav-illegal-parking-taipei/pull/1), opened from the GitHub account `jinguanchiou`.
+
+### `batch_detect.py`
+
+Runs the same detection and violation rule over every `.jpg` and `.JPG` in a directory. The model is loaded once.
+
+```bash
+python batch_detect.py <image_dir> [output_dir]
+```
+
+Defaults: `image_dir` is `D:\UAV\C`, `output_dir` is `./output/batch`.
+
+Outputs in the output directory:
+
+- `<stem>_result.png` and `<stem>_detections.json` for each image
+- `all_illegal_markers.csv`: illegal-vehicle centers (`marker_label,image_name,class,confidence,x_pixel,y_pixel`)
+- `summary.csv`: per-image vehicle, red-zone, legal, illegal, and timing counts
+- `all_detections.json`: run config, totals, and per-image detections
+
+### `convert_pixel_to_gps.py`
+
+Reads the batch marker CSV, pulls DJI XMP tags from each source image (GPS, relative altitude, gimbal roll/pitch/yaw), and back-projects each illegal-vehicle center onto a flat ground plane with the collinearity equations in the script. Camera intrinsics default to `f=2873.64`, `cx=15.89`, `cy=-6.54`, image size 4000×3000, matching `collinearity_math.py`. Images missing any required DJI tag are skipped.
+
+Detections of the same class whose TWD97 positions are within 10 m are merged into one cluster. The CLI keeps clusters with at least one sighting.
+
+```bash
+python convert_pixel_to_gps.py [markers.csv] [image_dir] [out.csv]
+```
+
+Defaults: `./output/batch/all_illegal_markers.csv`, `D:\UAV\C`, `./output/batch/illegal_vehicles_gps.csv`.
+
+The output CSV has `marker_label`, `class`, WGS84 `latitude`/`longitude`, `twd97_x`/`twd97_y`, `num_sightings`, and `source_images`.
+
+This path uses EXIF pose and a constant altitude. It does not read a depth map.
+
+### `visualize_map.py`
+
+Builds a Folium HTML map from the GPS CSV and the DJI EXIF of `.JPG` files in the image directory. The map shows an OpenStreetMap layer, an Esri satellite layer, the drone flight path, and one marker per unique vehicle, grouped by sighting count (1, 2, or 3 or more).
+
+```bash
+python visualize_map.py [vehicles.csv] [image_dir] [out.html]
+```
+
+Defaults: `./output/batch_v2/illegal_vehicles_gps.csv`, `D:\UAV\C`, `./output/batch_v2/map.html`. Those CSV and HTML defaults differ from the `./output/batch` paths used by the GPS script, so pass matching paths when you run the three scripts in sequence.
+
+## Other scripts
+
+| Script | Role |
+| --- | --- |
+| `red_line_detector.py` | Red-curb segmentation, HSV fallback, and bounding-box overlap |
+| `train_red_line_seg.py` | Trains YOLOv8n-seg on `red_line_dataset/` with `project=runs/segment` and `name=red_line_seg` |
+| `train_yolo.py` | Trains a detector on the CARPK dataset at `CARPK-1/extracted/CarPK/CarPK/CarPK.yaml` |
+| `download_carpk.py` | Downloads the CARPK dataset from Roboflow |
+| `fix_labels.py` | Rewrites CARPK label class indices to `0` |
+| `get_exif.py` | Prints DJI XMP tags from a hardcoded image path |
+| `collinearity_math.py` | Worked collinearity examples with hardcoded pixels and TWD97 coordinates |
+
+The detection entry points use the VisDrone weights above. They do not load a CARPK-trained checkpoint.
+
+## Citations
+
+1. Ultralytics YOLOv8: Jocher, G., Chaurasia, A., and Qiu, J. (2023). *YOLO by Ultralytics*. https://github.com/ultralytics/ultralytics
+2. SAHI: Akyon, F. C., Altinuc, S. O., and Temizel, A. (2022). Slicing aided hyper inference and fine-tuning for small object detection. *IEEE International Conference on Image Processing (ICIP)*. https://github.com/obss/sahi
+3. VisDrone: Zhu, P., Wen, L., Du, D., et al. (2021). Detection and tracking meet drones challenge. *IEEE Transactions on Pattern Analysis and Machine Intelligence*.
+4. VisDrone YOLOv8x weights: Hugging Face repository `mshamrai/yolov8x-visdrone`.
